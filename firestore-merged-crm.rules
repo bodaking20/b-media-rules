@@ -6,8 +6,10 @@ rules_version = '2';
 // prefixed crm* and every CRM helper is prefixed crm*, so nothing in section B
 // can shadow or loosen anything in section A. Both apps share one database but
 // never one path.
-// Firestore has a single ruleset per database and rules only ever grant access,
-// so two match blocks on the same path would OR together. There are none here.
+// Section B also carries the one-time admin bootstrap: only
+// brainhack825@hotmail.com can create the very first admin, only for itself,
+// only while crmMeta/bootstrap does not exist, and the same batch must write
+// that claim doc. After the first admin, the door is closed.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -1198,6 +1200,27 @@ service cloud.firestore {
 
     // Shape of a self-signup from the sales app. Nobody can sign themselves up
     // as anything but a pending sales rep, and the chosen sales admin must be real.
+    // One-time bootstrap: only this mailbox can create the very first admin,
+    // only for itself, only while no admin claim exists. The claim doc is
+    // written in the same batch, and getAfter() sees it, so it is atomic.
+    function crmBootstrapEmail() {
+      return request.auth.token.email != null
+        && request.auth.token.email.lower() == 'brainhack825@hotmail.com';
+    }
+
+    function crmValidBootstrap(uid) {
+      let d = request.resource.data;
+      return crmBootstrapEmail()
+        && d.role == 'admin'
+        && d.status == 'active'
+        && d.uid == uid
+        && d.name is string && d.name.size() >= 2
+        && d.keys().hasOnly(['uid', 'name', 'phone', 'email', 'username', 'role',
+                             'status', 'createdAt', 'createdBy', 'updatedAt'])
+        && !exists(/databases/$(database)/documents/crmMeta/bootstrap)
+        && getAfter(/databases/$(database)/documents/crmMeta/bootstrap).data.claimedBy == request.auth.uid;
+    }
+
     function crmValidSignup() {
       let d = request.resource.data;
       return d.role == 'sales'
@@ -1237,7 +1260,7 @@ service cloud.firestore {
       allow list: if crmIsAdmin()
         || (crmIsSalesAdmin() && resource.data.parentId == request.auth.uid);
 
-      allow create: if crmIsSelf(uid) && (crmValidSignup() || crmValidInviteSignup());
+      allow create: if crmIsSelf(uid) && (crmValidSignup() || crmValidInviteSignup() || crmValidBootstrap(uid));
 
       allow update: if crmIsAdmin()
         || (
@@ -1279,6 +1302,17 @@ service cloud.firestore {
     match /crmSalesAdmins/{key} {
       allow read: if crmSignedIn();
       allow write: if crmIsAdmin();
+    }
+
+    // ---------- one-time admin claim ----------
+    match /crmMeta/{docId} {
+      allow read: if crmSignedIn();
+      allow create: if docId == 'bootstrap'
+        && crmBootstrapEmail()
+        && !exists(/databases/$(database)/documents/crmMeta/bootstrap)
+        && request.resource.data.claimedBy == request.auth.uid
+        && request.resource.data.keys().hasOnly(['claimedBy', 'at']);
+      allow update, delete: if false;
     }
 
     // ---------- directory (names only, per team) ----------
